@@ -25,6 +25,7 @@ from nemo import lightning as nl
 from nemo.collections import llm
 from nemo.lightning.ckpt_utils import ckpt_to_context_subdir
 from nemo.collections.llm.gpt.data import ChatDataModule, MockDataModule
+from nemo.lightning.pytorch.callbacks.megatron_enable_experimental_callback import MegatronEnableExperimentalCallback
 from nemo.collections.nlp.modules.common.tokenizer_utils import get_tokenizer
 from nemo.lightning.pytorch.callbacks import ModelCheckpoint
 from nemo.lightning.pytorch.optim import CosineAnnealingScheduler
@@ -176,6 +177,8 @@ if __name__ == "__main__":
         devices=args.devices,
         num_nodes=args.num_nodes,
         max_steps=args.max_steps,
+        enable_checkpointing=True,
+        callbacks=[MegatronEnableExperimentalCallback()],
         log_every_n_steps=args.log_interval,
         val_check_interval=args.val_check_interval,
         limit_val_batches=args.limit_val_batches,
@@ -305,17 +308,17 @@ if __name__ == "__main__":
 
     # performance optimizations
     # H100
-    model.config.moe_token_dispatcher_type = "flex"
-    model.config.moe_enable_deepep = True
-    model.config.moe_shared_expert_overlap = False
+    # model.config.moe_token_dispatcher_type = "flex"
+    # model.config.moe_enable_deepep = True
+    # model.config.moe_shared_expert_overlap = False
     # Blackwell
     # model.config.moe_token_dispatcher_type = "alltoall"
     # model.config.moe_enable_deepep = False
     # model.config.moe_shared_expert_overlap = True
 
     # general performance optimizations
-    model.config.moe_permute_fusion = True
-    model.config.apply_rope_fusion = True
+    # model.config.moe_permute_fusion = True
+    # model.config.apply_rope_fusion = True
 
     if args.teacher_path:
         llm.distill(

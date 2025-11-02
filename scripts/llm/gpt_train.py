@@ -23,11 +23,20 @@ from megatron.core.optimizer import OptimizerConfig
 
 from nemo import lightning as nl
 from nemo.collections import llm
+from nemo.lightning.ckpt_utils import ckpt_to_context_subdir
 from nemo.collections.llm.gpt.data import ChatDataModule, MockDataModule
 from nemo.collections.nlp.modules.common.tokenizer_utils import get_tokenizer
 from nemo.lightning.pytorch.callbacks import ModelCheckpoint
 from nemo.lightning.pytorch.optim import CosineAnnealingScheduler
 from nemo.utils import logging
+
+# Import LoRA for PEFT
+try:
+    from nemo.collections.llm.peft import LoRA
+    LORA_AVAILABLE = True
+except ImportError:
+    LORA_AVAILABLE = False
+    logging.warning("LoRA not available. Install with pip install nemo[peft]")
 
 # Suppress lengthy HF warning
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -37,11 +46,17 @@ def get_args():
     """Parse the command-line arguments."""
     parser = ArgumentParser(
         description="""
-            Script for training GPT models. Supports 4 modes, with different arguments needed in addition to the required arguments:
+            Script for training GPT models. Supports multiple modes:
             1. Pretrain: no additional arguments required
-            2. SFT: --use-chat-data required
-            3. Distillation: --teacher_path required
-            4. SFT Distillation: --use-chat-data and --teacher_path required
+            2. SFT (Supervised Fine-Tuning): --use-chat-data required
+            3. LoRA Fine-Tuning: --lora required (parameter-efficient fine-tuning)
+            4. Distillation: --teacher_path required
+            5. SFT Distillation: --use-chat-data and --teacher_path required
+            
+            Memory Optimizations:
+            - Gradient Checkpointing: --recompute-granularity full --recompute-method uniform
+            - Context Parallelism: --cp_size N (for long sequences)
+            - LoRA: --lora (reduces memory vs full fine-tuning)
             """
     )
     parser.add_argument("--name", type=str, required=True, help="Experiment name")
@@ -61,6 +76,8 @@ def get_args():
     parser.add_argument("--tp_size", type=int, default=1, help="Tensor parallel size")
     parser.add_argument("--cp_size", type=int, default=1, help="Context parallel size")
     parser.add_argument("--pp_size", type=int, default=1, help="Pipeline parallel size")
+    parser.add_argument("--num_layers_in_first_pipeline_stage", type=int, default=None, help="Number of layers in the first pipeline stage. If None, pipeline parallelism will default to evenly split layers.")
+    parser.add_argument("--num_layers_in_last_pipeline_stage", type=int, default=None, help="Number of layers in the last pipeline stage. If None, pipeline parallelism will default to evenly split layers.")
     parser.add_argument("--ep_size", type=int, default=1, help="Expert parallel size")
     parser.add_argument("--precision", type=str, default="bf16-mixed", help="Datatype for models and optimizer")
     parser.add_argument("--devices", type=int, default=1, help="Number of GPUs to use per node")
@@ -98,6 +115,29 @@ def get_args():
     parser.add_argument("--limit_val_batches", type=int, default=32, help="Number of batches per validation stage")
     parser.add_argument("--log_interval", type=int, default=10, help="Write to log every _ steps")
     parser.add_argument("--legacy_ckpt", action="store_true", help="Load ckpt saved with TE < 1.14")
+    
+    # Gradient/Activation Checkpointing arguments
+    parser.add_argument("--recompute-granularity", type=str, default=None, 
+                       choices=["full", "selective"], 
+                       help="Activation recomputation granularity. 'full' recomputes entire layers, 'selective' recomputes only attention.")
+    parser.add_argument("--recompute-method", type=str, default=None,
+                       choices=["uniform", "block"],
+                       help="Activation recomputation method. 'uniform' checkpoints evenly, 'block' checkpoints first N layers.")
+    parser.add_argument("--recompute-num-layers", type=int, default=None,
+                       help="Checkpoint chunk size for 'uniform' method (must divide evenly into total layers per pipeline stage), "
+                            "or number of layers to checkpoint for 'block' method. Defaults to 1 for uniform if not specified. "
+                            "Use 1 for maximum memory savings (checkpoint every layer).")
+    
+    # LoRA/PEFT arguments
+    parser.add_argument("--lora", action="store_true", help="Enable LoRA (Low-Rank Adaptation) for parameter-efficient fine-tuning")
+    parser.add_argument("--lora-rank", type=int, default=32, help="LoRA rank/dimension (default: 32)")
+    parser.add_argument("--lora-alpha", type=int, default=32, help="LoRA alpha scaling factor (default: 32)")
+    parser.add_argument("--lora-dropout", type=float, default=0.0, help="LoRA dropout rate (default: 0.0)")
+    parser.add_argument("--lora-target-modules", nargs="+", 
+                       default=["linear_q_down_proj", "linear_q_up_proj", "linear_kv_down_proj", "linear_kv_up_proj", "linear_proj"],
+                       help="Target modules for LoRA. For DeepSeek-V3 MLA: linear_q_down_proj, linear_q_up_proj, linear_kv_down_proj, linear_kv_up_proj, linear_proj. "
+                            "For standard transformers: linear_qkv, linear_proj, linear_fc1, linear_fc2")
+    
     return parser.parse_args()
 
 
@@ -116,6 +156,8 @@ if __name__ == "__main__":
     strategy = nl.MegatronStrategy(
         tensor_model_parallel_size=args.tp_size,
         pipeline_model_parallel_size=args.pp_size,
+        num_layers_in_first_pipeline_stage=args.num_layers_in_first_pipeline_stage,
+        num_layers_in_last_pipeline_stage=args.num_layers_in_last_pipeline_stage,
         context_parallel_size=args.cp_size,
         expert_model_parallel_size=args.ep_size,
         sequence_parallel=(args.tp_size > 1),
@@ -216,9 +258,50 @@ if __name__ == "__main__":
         restore_config=nl.RestoreConfig(path=args.model_path),
     )
 
+    ## Load and configure the model if using gradient checkpointing
+    # We need to modify model config before training starts
+    model = args.model_path
+    if args.recompute_granularity and isinstance(args.model_path, str):
+        # Load the model to modify its config
+        logging.info(f"Loading model from {args.model_path} to configure gradient checkpointing...")
+        from nemo.lightning import io as nlio
+        model = nlio.load_context(ckpt_to_context_subdir(args.model_path), subpath="model")
+        
+        if hasattr(model, 'config'):
+            logging.info(f"Enabling gradient checkpointing: granularity={args.recompute_granularity}, "
+                       f"method={args.recompute_method}, num_layers={args.recompute_num_layers}")
+            model.config.recompute_granularity = args.recompute_granularity
+            model.config.recompute_method = args.recompute_method
+            if args.recompute_num_layers is not None:
+                model.config.recompute_num_layers = args.recompute_num_layers
+            else:
+                # Default to 1 for uniform method (checkpoint every layer)
+                if args.recompute_method == 'uniform':
+                    model.config.recompute_num_layers = 1
+                    logging.info(f"Using default recompute_num_layers=1 for uniform method")
+
+    ## Configure LoRA (Parameter-Efficient Fine-Tuning)
+    lora_transform = None
+    if args.lora:
+        if not LORA_AVAILABLE:
+            raise ImportError("LoRA is not available. Please install with: pip install nemo[peft]")
+        
+        logging.info(f"Enabling LoRA for DeepSeek-V3: rank={args.lora_rank}, alpha={args.lora_alpha}, "
+                   f"dropout={args.lora_dropout}")
+        logging.info(f"LoRA target modules (MLA layers): {args.lora_target_modules}")
+        logging.info("Note: For optimal LoRA training on DeepSeek-V3, consider: "
+                   "--lr 1e-4, sequence_parallel=True (enabled via tp_size>1)")
+        
+        lora_transform = LoRA(
+            target_modules=args.lora_target_modules,
+            dim=args.lora_rank,
+            alpha=args.lora_alpha,
+            dropout=args.lora_dropout,
+        )
+
     if args.teacher_path:
         llm.distill(
-            student_model_path=args.model_path,
+            student_model_path=args.model_path,  # distill() expects path, not model object
             teacher_model_path=args.teacher_path,
             distillation_config_path=args.kd_config,
             data=data,
@@ -227,14 +310,16 @@ if __name__ == "__main__":
             resume=resume,
             optim=optim,
             tokenizer=get_tokenizer(args.tokenizer) if args.tokenizer else None,
+            model_transform=lora_transform,
         )
     else:
         llm.train(
-            model=args.model_path,
+            model=model,
             data=data,
             trainer=trainer,
             optim=optim,
             log=logger,
             resume=resume,
             tokenizer="data" if args.use_chat_data else "model",
+            model_transform=lora_transform,
         )

@@ -42,6 +42,24 @@ except ImportError:
 # Suppress lengthy HF warning
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
+# Monkey-patch WrappedAdapterIO to add save_sharded_strategy property for ModelOpt compatibility
+def _patch_wrapped_adapter_io():
+    """Add save_sharded_strategy property to WrappedAdapterIO for ModelOpt checkpoint saving."""
+    try:
+        from nemo.lightning.pytorch.callbacks.peft import WrappedAdapterIO
+        
+        if not hasattr(WrappedAdapterIO, 'save_sharded_strategy'):
+            def _get_save_sharded_strategy(self):
+                """Delegate to underlying checkpoint_io for ModelOpt compatibility."""
+                return self.checkpoint_io.save_sharded_strategy if hasattr(self.checkpoint_io, 'save_sharded_strategy') else None
+            
+            WrappedAdapterIO.save_sharded_strategy = property(_get_save_sharded_strategy)
+            logging.debug("Patched WrappedAdapterIO with save_sharded_strategy property")
+    except ImportError:
+        pass  # WrappedAdapterIO not available, no patching needed
+
+_patch_wrapped_adapter_io()
+
 
 def get_args():
     """Parse the command-line arguments."""

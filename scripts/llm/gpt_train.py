@@ -134,9 +134,11 @@ def get_args():
     parser.add_argument("--lora-alpha", type=int, default=32, help="LoRA alpha scaling factor (default: 32)")
     parser.add_argument("--lora-dropout", type=float, default=0.0, help="LoRA dropout rate (default: 0.0)")
     parser.add_argument("--lora-target-modules", nargs="+", 
-                       default=["linear_q_down_proj", "linear_q_up_proj", "linear_kv_down_proj", "linear_kv_up_proj", "linear_proj"],
-                       help="Target modules for LoRA. For DeepSeek-V3 MLA: linear_q_down_proj, linear_q_up_proj, linear_kv_down_proj, linear_kv_up_proj, linear_proj. "
-                            "For standard transformers: linear_qkv, linear_proj, linear_fc1, linear_fc2")
+                       default=["linear_proj"],
+                       help="Target modules for LoRA. Default is 'linear_proj' (recommended/safest). "
+                            "For DeepSeek-V3 MLA you may optionally include linear_q_down_proj linear_q_up_proj "
+                            "linear_kv_down_proj linear_kv_up_proj linear_proj, but this requires extra validation. "
+                            "For standard transformers the typical set is linear_qkv linear_proj linear_fc1 linear_fc2.")
     
     return parser.parse_args()
 
@@ -227,8 +229,10 @@ if __name__ == "__main__":
         optimizer="adam",
         lr=args.lr,
         bf16=("bf16" in args.precision),
-        use_distributed_optimizer=True,
+        use_distributed_optimizer=not args.lora,
     )
+    if args.lora:
+        logging.info("LoRA enabled: disabling distributed optimizer to avoid grad-reduction issues.")
     sched = CosineAnnealingScheduler(
         max_steps=args.max_steps,
         warmup_steps=args.warmup_steps,
@@ -258,27 +262,32 @@ if __name__ == "__main__":
         restore_config=nl.RestoreConfig(path=args.model_path),
     )
 
-    ## Load and configure the model if using gradient checkpointing
-    # We need to modify model config before training starts
+    ## Load and configure the model if using gradient checkpointing or LoRA
+    # We need to modify model config before training starts when either feature is requested.
     model = args.model_path
-    if args.recompute_granularity and isinstance(args.model_path, str):
-        # Load the model to modify its config
-        logging.info(f"Loading model from {args.model_path} to configure gradient checkpointing...")
+    if (args.recompute_granularity or args.lora) and isinstance(args.model_path, str):
+        logging.info(f"Loading model from {args.model_path} to apply configuration overrides...")
         from nemo.lightning import io as nlio
         model = nlio.load_context(ckpt_to_context_subdir(args.model_path), subpath="model")
-        
+
         if hasattr(model, 'config'):
-            logging.info(f"Enabling gradient checkpointing: granularity={args.recompute_granularity}, "
-                       f"method={args.recompute_method}, num_layers={args.recompute_num_layers}")
-            model.config.recompute_granularity = args.recompute_granularity
-            model.config.recompute_method = args.recompute_method
-            if args.recompute_num_layers is not None:
-                model.config.recompute_num_layers = args.recompute_num_layers
-            else:
-                # Default to 1 for uniform method (checkpoint every layer)
-                if args.recompute_method == 'uniform':
+            if args.recompute_granularity:
+                logging.info(
+                    f"Enabling gradient checkpointing: granularity={args.recompute_granularity}, "
+                    f"method={args.recompute_method}, num_layers={args.recompute_num_layers}"
+                )
+                model.config.recompute_granularity = args.recompute_granularity
+                model.config.recompute_method = args.recompute_method
+                if args.recompute_num_layers is not None:
+                    model.config.recompute_num_layers = args.recompute_num_layers
+                elif args.recompute_method == 'uniform':
                     model.config.recompute_num_layers = 1
-                    logging.info(f"Using default recompute_num_layers=1 for uniform method")
+                    logging.info("Using default recompute_num_layers=1 for uniform method")
+
+            if args.lora:
+                if getattr(model.config, "cross_entropy_loss_fusion", True):
+                    logging.info("Disabling cross_entropy_loss_fusion for LoRA compatibility.")
+                    model.config.cross_entropy_loss_fusion = False
 
     ## Configure LoRA (Parameter-Efficient Fine-Tuning)
     lora_transform = None

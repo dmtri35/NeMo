@@ -164,7 +164,7 @@ if __name__ == "__main__":
         expert_model_parallel_size=args.ep_size,
         sequence_parallel=(args.tp_size > 1),
         ddp=DistributedDataParallelConfig(
-            grad_reduce_in_fp32=True,
+            grad_reduce_in_fp32=False,
             overlap_grad_reduce=True,
             overlap_param_gather=True,
             check_for_nan_in_grad=True,
@@ -185,7 +185,7 @@ if __name__ == "__main__":
             precision=args.precision,
             params_dtype=torch.bfloat16 if "bf16" in args.precision else torch.float32,
             autocast_enabled=False,
-            grad_reduce_in_fp32=True,
+            grad_reduce_in_fp32=False,
         ),
     )
 
@@ -265,29 +265,22 @@ if __name__ == "__main__":
     ## Load and configure the model if using gradient checkpointing or LoRA
     # We need to modify model config before training starts when either feature is requested.
     model = args.model_path
-    if (args.recompute_granularity or args.lora) and isinstance(args.model_path, str):
-        logging.info(f"Loading model from {args.model_path} to apply configuration overrides...")
-        from nemo.lightning import io as nlio
-        model = nlio.load_context(ckpt_to_context_subdir(args.model_path), subpath="model")
+    logging.info(f"Loading model from {args.model_path} to apply configuration overrides...")
+    from nemo.lightning import io as nlio
+    model = nlio.load_context(ckpt_to_context_subdir(args.model_path), subpath="model")
 
-        if hasattr(model, 'config'):
-            if args.recompute_granularity:
-                logging.info(
-                    f"Enabling gradient checkpointing: granularity={args.recompute_granularity}, "
-                    f"method={args.recompute_method}, num_layers={args.recompute_num_layers}"
-                )
-                model.config.recompute_granularity = args.recompute_granularity
-                model.config.recompute_method = args.recompute_method
-                if args.recompute_num_layers is not None:
-                    model.config.recompute_num_layers = args.recompute_num_layers
-                elif args.recompute_method == 'uniform':
-                    model.config.recompute_num_layers = 1
-                    logging.info("Using default recompute_num_layers=1 for uniform method")
-
-            if args.lora:
-                if getattr(model.config, "cross_entropy_loss_fusion", True):
-                    logging.info("Disabling cross_entropy_loss_fusion for LoRA compatibility.")
-                    model.config.cross_entropy_loss_fusion = False
+    if args.recompute_granularity:
+        logging.info(
+            f"Enabling gradient checkpointing: granularity={args.recompute_granularity}, "
+            f"method={args.recompute_method}, num_layers={args.recompute_num_layers}"
+        )
+        model.config.recompute_granularity = args.recompute_granularity
+        model.config.recompute_method = args.recompute_method
+        if args.recompute_num_layers is not None:
+            model.config.recompute_num_layers = args.recompute_num_layers
+        elif args.recompute_method == 'uniform':
+            model.config.recompute_num_layers = 1
+            logging.info("Using default recompute_num_layers=1 for uniform method")
 
     ## Configure LoRA (Parameter-Efficient Fine-Tuning)
     lora_transform = None
@@ -307,6 +300,22 @@ if __name__ == "__main__":
             alpha=args.lora_alpha,
             dropout=args.lora_dropout,
         )
+
+        model.config.cross_entropy_loss_fusion = False
+
+    # performance optimizations
+    # H100
+    model.config.moe_token_dispatcher_type = "flex"
+    model.config.moe_enable_deepep = True
+    model.config.moe_shared_expert_overlap = False
+    # Blackwell
+    # model.config.moe_token_dispatcher_type = "alltoall"
+    # model.config.moe_enable_deepep = False
+    # model.config.moe_shared_expert_overlap = True
+
+    # general performance optimizations
+    model.config.moe_permute_fusion = True
+    model.config.apply_rope_fusion = True
 
     if args.teacher_path:
         llm.distill(

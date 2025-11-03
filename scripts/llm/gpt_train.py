@@ -134,6 +134,7 @@ def get_args():
     parser.add_argument("--limit_val_batches", type=int, default=32, help="Number of batches per validation stage")
     parser.add_argument("--log_interval", type=int, default=10, help="Write to log every _ steps")
     parser.add_argument("--legacy_ckpt", action="store_true", help="Load ckpt saved with TE < 1.14")
+    parser.add_argument("--num_workers", type=int, default=2, help="Number of workers for data loading")
     
     # Gradient/Activation Checkpointing arguments
     parser.add_argument("--recompute-granularity", type=str, default=None, 
@@ -174,6 +175,31 @@ if __name__ == "__main__":
     args = get_args()
 
     ## Initialize the strategy and trainer
+    # Configure DDP for LoRA: Both OptimizerConfig and DDPConfig must have matching use_distributed_optimizer
+    # When LoRA is used, we disable distributed optimizer and related optimizations
+    use_distributed_opt = not args.lora  # Disabled for LoRA to avoid bucket issues
+    
+    ddp_config_kwargs = dict(
+        grad_reduce_in_fp32=False,
+        check_for_nan_in_grad=True,
+        average_in_collective=True,
+        use_distributed_optimizer=use_distributed_opt,  # Must match OptimizerConfig
+    )
+    
+    if args.lora:
+        # For LoRA, disable gradient reduction overlaps to avoid gradient sync issues
+        # DDP bucketing is automatically disabled in megatron_parallel.py when PEFT is detected
+        logging.info("LoRA enabled: disabling distributed optimizer and gradient reduction overlaps in DDP config")
+        ddp_config_kwargs.update({
+            'overlap_grad_reduce': False,
+            'overlap_param_gather': False,
+        })
+    else:
+        ddp_config_kwargs.update({
+            'overlap_grad_reduce': True,
+            'overlap_param_gather': True,
+        })
+    
     strategy = nl.MegatronStrategy(
         tensor_model_parallel_size=args.tp_size,
         pipeline_model_parallel_size=args.pp_size,
@@ -182,13 +208,7 @@ if __name__ == "__main__":
         context_parallel_size=args.cp_size,
         expert_model_parallel_size=args.ep_size,
         sequence_parallel=(args.tp_size > 1),
-        ddp=DistributedDataParallelConfig(
-            grad_reduce_in_fp32=False,
-            overlap_grad_reduce=True,
-            overlap_param_gather=True,
-            check_for_nan_in_grad=True,
-            average_in_collective=True,
-        ),
+        ddp=DistributedDataParallelConfig(**ddp_config_kwargs),
         ckpt_load_strictness=StrictHandling.LOG_ALL if args.legacy_ckpt else None,
     )
     trainer = nl.Trainer(
@@ -234,6 +254,7 @@ if __name__ == "__main__":
             global_batch_size=args.gbs,
             micro_batch_size=args.mbs,
             use_hf_tokenizer_chat_template=True,
+            num_workers=args.num_workers,
         )
     else:
         data = llm.PreTrainingDataModule(
@@ -243,17 +264,23 @@ if __name__ == "__main__":
             micro_batch_size=args.mbs,
             split=args.split,
             index_mapping_dir=args.index_mapping_dir,
+            num_workers=args.num_workers,
         )
 
     ## Set up optimizer
+    # Ensure lr is not None (required by Megatron optimizer)
+    if args.lr is None or args.lr == 0:
+        raise ValueError(f"Learning rate must be > 0, got: {args.lr}")
+    
     optim_config = OptimizerConfig(
         optimizer="adam",
         lr=args.lr,
+        min_lr=args.min_lr,  # Add min_lr to optimizer config for better compatibility
         bf16=("bf16" in args.precision),
-        use_distributed_optimizer=not args.lora,
+        use_distributed_optimizer=use_distributed_opt,  # Must match DDPConfig
     )
     if args.lora:
-        logging.info("LoRA enabled: disabling distributed optimizer to avoid grad-reduction issues.")
+        logging.info("LoRA enabled: disabling distributed optimizer in both OptimizerConfig and DDPConfig")
     sched = CosineAnnealingScheduler(
         max_steps=args.max_steps,
         warmup_steps=args.warmup_steps,

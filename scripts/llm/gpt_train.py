@@ -221,6 +221,7 @@ if __name__ == "__main__":
         num_layers_in_last_pipeline_stage=args.num_layers_in_last_pipeline_stage,
         context_parallel_size=args.cp_size,
         expert_model_parallel_size=args.ep_size,
+        expert_tensor_parallel_size=1,
         sequence_parallel=(args.tp_size > 1),
         ddp=DistributedDataParallelConfig(**ddp_config_kwargs),
         ckpt_load_strictness=StrictHandling.LOG_ALL if args.legacy_ckpt else None,

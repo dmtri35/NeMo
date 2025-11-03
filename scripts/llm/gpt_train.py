@@ -147,6 +147,20 @@ def get_args():
                        help="Checkpoint chunk size for 'uniform' method (must divide evenly into total layers per pipeline stage), "
                             "or number of layers to checkpoint for 'block' method. Defaults to 1 for uniform if not specified. "
                             "Use 1 for maximum memory savings (checkpoint every layer).")
+    parser.add_argument("--recompute-modules", nargs="+", type=str, default=["core_attn", "moe", "mlp"],
+                       help="The submodules to recompute. "
+                       'choices: "core_attn", "moe_act", "layernorm", "mla_up_proj", '
+                       '         "mlp", "moe", "shared_experts". '
+                       'default: ["core_attn", "moe", "mlp"].'
+                       '"core_attn": recompute the core attention part of the transformer layer. '
+                       '"moe_act": recompute the MoE MLP activation function. '
+                       '"layernorm": recompute the input_layernorm and pre_mlp_layernorm. '
+                       '"mla_up_proj": recompute the MLA up projection and RoPE applying parts.'
+                       '"mlp": recompute the dense MLP layer.'
+                       '"moe": recompute the MoE layer.'
+                       '"shared_experts": recompute the shared experts in the MoE layer.'
+                       '"moe_act", "layernorm", and "mla_up_proj" use output-discarding checkpointing, '
+                       '"core_attn", "mlp", "moe", and "shared_experts" use normal checkpointing.')
     
     # LoRA/PEFT arguments
     parser.add_argument("--lora", action="store_true", help="Enable LoRA (Low-Rank Adaptation) for parameter-efficient fine-tuning")
@@ -154,8 +168,8 @@ def get_args():
     parser.add_argument("--lora-alpha", type=int, default=32, help="LoRA alpha scaling factor (default: 32)")
     parser.add_argument("--lora-dropout", type=float, default=0.0, help="LoRA dropout rate (default: 0.0)")
     parser.add_argument("--lora-target-modules", nargs="+", 
-                       default=["linear_proj"],
-                       help="Target modules for LoRA. Default is 'linear_proj' (recommended/safest). "
+                       default=["linear_proj", "linear_q_proj", "linear_q_up_proj", "linear_kv_up_proj", "linear_q_down_proj", "linear_kv_down_proj", "linear_fc1", "linear_fc2"],
+                       help="Target modules for LoRA"
                             "For DeepSeek-V3 MLA you may optionally include linear_q_down_proj linear_q_up_proj "
                             "linear_kv_down_proj linear_kv_up_proj linear_proj, but this requires extra validation. "
                             "For standard transformers the typical set is linear_qkv linear_proj linear_fc1 linear_fc2.")
@@ -326,9 +340,12 @@ if __name__ == "__main__":
         model.config.recompute_method = args.recompute_method
         if args.recompute_num_layers is not None:
             model.config.recompute_num_layers = args.recompute_num_layers
-        elif args.recompute_method == 'uniform':
+        elif args.recompute_method == 'uniform' and args.recompute_granularity == 'full':
             model.config.recompute_num_layers = 1
             logging.info("Using default recompute_num_layers=1 for uniform method")
+        if args.recompute_modules is not None:
+            model.config.recompute_modules = args.recompute_modules
+            logging.info(f"Recompute modules: {model.config.recompute_modules}")
 
     ## Configure LoRA (Parameter-Efficient Fine-Tuning)
     lora_transform = None

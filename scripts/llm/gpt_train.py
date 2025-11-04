@@ -17,6 +17,7 @@ from argparse import ArgumentParser
 
 import torch
 from lightning.pytorch.loggers import TensorBoardLogger
+from lightning.pytorch.profilers import PyTorchProfiler
 from megatron.core.dist_checkpointing.validation import StrictHandling
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.optimizer import OptimizerConfig
@@ -177,6 +178,16 @@ def get_args():
 
     parser.add_argument("--fsdp", action="store_true", help="Enable FSDP (Fully Sharded Data Parallel) for training")
     
+    # Profiling arguments
+    parser.add_argument("--profile", action="store_true", help="Enable PyTorch profiler for performance analysis")
+    parser.add_argument("--profile-dir", type=str, default=None, help="Directory to save profiler traces (default: log_dir/profile)")
+    parser.add_argument("--profile-start-step", type=int, default=10, help="Step to start profiling (default: 10)")
+    parser.add_argument("--profile-end-step", type=int, default=20, help="Step to end profiling (default: 20)")
+    parser.add_argument("--profile-record-shapes", action="store_true", help="Record tensor shapes in profiler (adds overhead)")
+    parser.add_argument("--profile-with-stack", action="store_true", help="Record stack traces in profiler (adds overhead)")
+    parser.add_argument("--profile-with-flops", action="store_true", help="Estimate FLOPs in profiler")
+    parser.add_argument("--profile-with-modules", action="store_true", help="Record module hierarchy in profiler")
+    
     return parser.parse_args()
 
 
@@ -192,31 +203,15 @@ if __name__ == "__main__":
     args = get_args()
 
     ## Initialize the strategy and trainer
-    # Configure DDP for LoRA: Both OptimizerConfig and DDPConfig must have matching use_distributed_optimizer
-    # When LoRA is used, we disable distributed optimizer and related optimizations
-    use_distributed_opt = not args.lora  # Disabled for LoRA to avoid bucket issues
-    
     ddp_config_kwargs = dict(
         grad_reduce_in_fp32=False,
         check_for_nan_in_grad=True,
         average_in_collective=True,
-        use_distributed_optimizer=use_distributed_opt,  # Must match OptimizerConfig
+        use_distributed_optimizer=True,
         use_megatron_fsdp=args.fsdp,
+        overlap_grad_reduce=True,
+        overlap_param_gather=True,
     )
-    
-    if args.lora:
-        # For LoRA, disable gradient reduction overlaps to avoid gradient sync issues
-        # DDP bucketing is automatically disabled in megatron_parallel.py when PEFT is detected
-        logging.info("LoRA enabled: disabling distributed optimizer and gradient reduction overlaps in DDP config")
-        ddp_config_kwargs.update({
-            'overlap_grad_reduce': False,
-            'overlap_param_gather': False,
-        })
-    else:
-        ddp_config_kwargs.update({
-            'overlap_grad_reduce': True,
-            'overlap_param_gather': True,
-        })
     
     strategy = nl.MegatronStrategy(
         tensor_model_parallel_size=args.tp_size,
@@ -226,11 +221,47 @@ if __name__ == "__main__":
         context_parallel_size=args.cp_size,
         expert_model_parallel_size=args.ep_size,
         expert_tensor_parallel_size=args.etp_size,
-        sequence_parallel=(args.tp_size > 2),
+        sequence_parallel=(args.tp_size > 1),
         fsdp="megatron" if args.fsdp else None,
         ddp=DistributedDataParallelConfig(**ddp_config_kwargs),
         ckpt_load_strictness=StrictHandling.LOG_ALL if args.legacy_ckpt else None,
     )
+    
+    ## Set up profiler if requested
+    profiler = None
+    if args.profile:
+        profile_dir = args.profile_dir or os.path.join(args.log_dir, args.name, "profile")
+        os.makedirs(profile_dir, exist_ok=True)
+        
+        logging.info(f"PyTorch Profiler enabled:")
+        logging.info(f"  Profile directory: {profile_dir}")
+        logging.info(f"  Profile steps: {args.profile_start_step} to {args.profile_end_step}")
+        logging.info(f"  Record shapes: {args.profile_record_shapes}")
+        logging.info(f"  With stack: {args.profile_with_stack}")
+        logging.info(f"  With FLOPs: {args.profile_with_flops}")
+        logging.info(f"  With modules: {args.profile_with_modules}")
+        
+        # Schedule: wait for start_step, then warmup 1 step, then active for (end-start) steps
+        schedule = torch.profiler.schedule(
+            wait=args.profile_start_step,
+            warmup=1,
+            active=args.profile_end_step - args.profile_start_step,
+            repeat=1,
+        )
+        
+        profiler = PyTorchProfiler(
+            dirpath=profile_dir,
+            filename="profile",
+            export_to_chrome=True,
+            record_shapes=args.profile_record_shapes,
+            with_stack=args.profile_with_stack,
+            with_flops=args.profile_with_flops,
+            with_modules=args.profile_with_modules,
+            schedule=schedule,
+            on_trace_ready=torch.profiler.tensorboard_trace_handler(profile_dir),
+            profile_memory=True,
+        )
+    
     trainer = nl.Trainer(
         devices=args.devices,
         num_nodes=args.num_nodes,
@@ -248,6 +279,7 @@ if __name__ == "__main__":
             autocast_enabled=False,
             grad_reduce_in_fp32=False,
         ),
+        profiler=profiler,
     )
 
     ## Set up dataset
@@ -297,7 +329,12 @@ if __name__ == "__main__":
         lr=args.lr,
         min_lr=args.min_lr,  # Add min_lr to optimizer config for better compatibility
         bf16=("bf16" in args.precision),
-        use_distributed_optimizer=use_distributed_opt,  # Must match DDPConfig
+        use_distributed_optimizer=True, 
+        use_precision_aware_optimizer=True,
+        main_params_dtype=torch.float32,
+        main_grads_dtype=torch.bfloat16,
+        exp_avg_dtype=torch.bfloat16,
+        exp_avg_sq_dtype=torch.bfloat16,
     )
     if args.lora:
         logging.info("LoRA enabled: disabling distributed optimizer in both OptimizerConfig and DDPConfig")
@@ -376,9 +413,9 @@ if __name__ == "__main__":
 
     # performance optimizations
     # H100
-    # model.config.moe_token_dispatcher_type = "flex"
-    # model.config.moe_enable_deepep = True
-    # model.config.moe_shared_expert_overlap = False
+    model.config.moe_token_dispatcher_type = "flex"
+    model.config.moe_enable_deepep = True
+    model.config.moe_shared_expert_overlap = False
     # Blackwell
     # model.config.moe_token_dispatcher_type = "alltoall"
     # model.config.moe_enable_deepep = False

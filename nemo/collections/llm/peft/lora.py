@@ -435,7 +435,11 @@ if HAVE_TE:
             lora_res = lora_res * self.scale
             if self.dropout_position == 'post':
                 lora_res = self.dropout(lora_res)
-            return res + lora_res
+            # Return tuple to match signature of base linear layers
+            # TELinear/ColumnParallelLinear return (output, bias)
+            if isinstance(res, tuple):
+                return res[0] + lora_res, res[1]
+            return res + lora_res, None
 
 
 class LinearAdapter(nn.Linear):
@@ -555,7 +559,11 @@ class LinearAdapter(nn.Linear):
         lora_res = lora_res * self.scale
         if self.dropout_position == 'post':
             lora_res = self.dropout(lora_res)
-        return res + lora_res
+        # Return tuple to match signature of base linear layers
+        # Megatron Linear/ColumnParallelLinear return (output, bias)
+        if isinstance(res, tuple):
+            return res[0] + lora_res, res[1]
+        return res + lora_res, None
 
 
 def patch_linear_module(

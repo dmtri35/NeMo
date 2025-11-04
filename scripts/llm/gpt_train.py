@@ -98,6 +98,7 @@ def get_args():
     parser.add_argument("--num_layers_in_first_pipeline_stage", type=int, default=None, help="Number of layers in the first pipeline stage. If None, pipeline parallelism will default to evenly split layers.")
     parser.add_argument("--num_layers_in_last_pipeline_stage", type=int, default=None, help="Number of layers in the last pipeline stage. If None, pipeline parallelism will default to evenly split layers.")
     parser.add_argument("--ep_size", type=int, default=1, help="Expert parallel size")
+    parser.add_argument("--etp_size", type=int, default=1, help="Expert tensor parallel size")
     parser.add_argument("--precision", type=str, default="bf16-mixed", help="Datatype for models and optimizer")
     parser.add_argument("--devices", type=int, default=1, help="Number of GPUs to use per node")
     parser.add_argument("--num_nodes", type=int, default=1, help="Number of nodes to use")
@@ -173,6 +174,8 @@ def get_args():
                             "For DeepSeek-V3 MLA you may optionally include linear_q_down_proj linear_q_up_proj "
                             "linear_kv_down_proj linear_kv_up_proj linear_proj, but this requires extra validation. "
                             "For standard transformers the typical set is linear_qkv linear_proj linear_fc1 linear_fc2.")
+
+    parser.add_argument("--fsdp", action="store_true", help="Enable FSDP (Fully Sharded Data Parallel) for training")
     
     return parser.parse_args()
 
@@ -198,6 +201,7 @@ if __name__ == "__main__":
         check_for_nan_in_grad=True,
         average_in_collective=True,
         use_distributed_optimizer=use_distributed_opt,  # Must match OptimizerConfig
+        use_megatron_fsdp=args.fsdp,
     )
     
     if args.lora:
@@ -221,8 +225,9 @@ if __name__ == "__main__":
         num_layers_in_last_pipeline_stage=args.num_layers_in_last_pipeline_stage,
         context_parallel_size=args.cp_size,
         expert_model_parallel_size=args.ep_size,
-        expert_tensor_parallel_size=1,
-        sequence_parallel=(args.tp_size > 1),
+        expert_tensor_parallel_size=args.etp_size,
+        sequence_parallel=(args.tp_size > 2),
+        fsdp="megatron" if args.fsdp else None,
         ddp=DistributedDataParallelConfig(**ddp_config_kwargs),
         ckpt_load_strictness=StrictHandling.LOG_ALL if args.legacy_ckpt else None,
     )
@@ -320,7 +325,7 @@ if __name__ == "__main__":
 
     ## Set up resume and/or restore functionality
     resume = nl.AutoResume(
-        resume_if_exists=True,
+        resume_if_exists=False,
         resume_ignore_no_checkpoint=True,
         restore_config=nl.RestoreConfig(path=args.model_path),
     )
@@ -380,8 +385,8 @@ if __name__ == "__main__":
     # model.config.moe_shared_expert_overlap = True
 
     # general performance optimizations
-    # model.config.moe_permute_fusion = True
-    # model.config.apply_rope_fusion = True
+    model.config.moe_permute_fusion = True
+    model.config.apply_rope_fusion = True
 
     if args.teacher_path:
         llm.distill(

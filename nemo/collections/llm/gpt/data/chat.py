@@ -45,6 +45,7 @@ class ChatDataModule(FineTuningDataModule):
         num_workers: int = 8,
         pin_memory: bool = True,
         persistent_workers: bool = False,
+        prefetch_factor: int = 32,
         packed_sequence_specs: Optional["PackedSequenceSpecs"] = None,
         dataset_kwargs: Optional[Dict[str, Any]] = None,
         use_hf_tokenizer_chat_template: bool = False,
@@ -69,6 +70,7 @@ class ChatDataModule(FineTuningDataModule):
             num_workers,
             pin_memory,
             persistent_workers,
+            prefetch_factor,
             packed_sequence_specs,
             dataset_kwargs,
         )
